@@ -1,0 +1,131 @@
+name: Build iOS16 Optimized IPA
+# 作用：在 GitHub 免费 macOS runner 上，从公开源码编一个「iOS 16.2 + 巨魔可直接装」的未签名 IPA。
+# 与官方包唯一区别：iOS 16 上给网页账号配了代理时，不再关窗报错，而是忽略代理、直连打开。
+#
+# 用法：
+#   1. Fork https://github.com/ldjx7/multi-agent-account-manager
+#   2. 在你 fork 的仓库里新建 .github/workflows/ios16-build.yml，粘贴本文件全部内容并提交
+#   3. 进 Actions → Build iOS16 Optimized IPA → Run workflow
+#   4. 约 20~40 分钟跑完，在该次运行页面底部 Artifacts 下载 ios16-optimized-ipa
+#   5. IPA 传到手机，用 TrollStore 直接安装（无需签名、不会过期）
+on:
+  workflow_dispatch:
+concurrency:
+  group: ios16-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Build unsigned iOS16 IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - name: Clone upstream source
+        run: |
+          git clone --depth 1 https://github.com/ldjx7/multi-agent-account-manager.git upstream
+          cd upstream
+          git rev-parse --short HEAD | tee /tmp/commit.txt
+          echo "upstream_commit=$(cat /tmp/commit.txt)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: upstream/package-lock.json
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: upstream/src-tauri/mobile-sing-box/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream/src-tauri -> target
+      - name: Ensure iOS CLI dependencies (xcodegen + cocoapods)
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            tmp_xg="$(mktemp -d)"
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$tmp_xg/xcodegen.zip"; then
+              unzip -q "$tmp_xg/xcodegen.zip" -d "$tmp_xg"
+              sudo install -m 0755 "$tmp_xg/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+              if [ -d "$tmp_xg/xcodegen/share/xcodegen" ]; then
+                sudo mkdir -p /usr/local/share
+                sudo rm -rf /usr/local/share/xcodegen
+                sudo cp -R "$tmp_xg/xcodegen/share/xcodegen" /usr/local/share/xcodegen
+              fi
+            else
+              brew install xcodegen
+            fi
+            rm -rf "$tmp_xg"
+          fi
+          xcodegen --version
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+      - name: Apply iOS16 graceful-degradation patch
+        run: |
+          cd upstream
+          cat > /tmp/ios16.patch <<'PATCH'
+          diff --git a/src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift b/src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift
+          --- a/src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift
+          +++ b/src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift
+          @@ -927,12 +927,9 @@
+                 dataStore = persistentStore
+               } else {
+                 if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          -        AccountSessionCoordinator.shared.emitSessionFailed(
+          -          spec: spec,
+          -          reason: AccountSessionLanguage.text("网页账号代理需要 iOS 17 或更新版本", "Web account proxies require iOS 17 or later")
+          -        )
+          -        dismissSafely()
+          -        return
+          +        // iOS 16 及更早没有 WKWebsiteDataStore.proxyConfigurations（iOS 17 起才有），
+          +        // 代理无法绑定到网页会话；此处忽略代理、直连打开，而不是关窗失败。
+          +        NSLog("[maam] ios16: per-account proxy unavailable, fallback to direct")
+                 }
+                 dataStore = WKWebsiteDataStore.nonPersistent()
+               }
+          PATCH
+          if git apply --check /tmp/ios16.patch 2>/dev/null; then
+            git apply /tmp/ios16.patch
+            echo "::notice::iOS16 patch applied"
+          else
+            echo "::warning::上游代码已变，补丁未套用，本次产物等同官方原包（网页账号请保持不配代理）"
+          fi
+      - name: npm ci
+        working-directory: upstream
+        run: npm ci
+      - name: Build unsigned IPA
+        working-directory: upstream
+        env:
+          # 不注入官方私有扩展，产出纯社区版（无官方服务地址、无遥测）；Pro 私有功能官方包才有
+          DIEHAO_EDITION: community
+        run: bash scripts/build-ios-ipa.sh
+      - name: Verify minimum iOS version
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          import glob, plistlib, sys, zipfile
+          ipas = glob.glob("src-tauri/target/ios/*.ipa")
+          if not ipas:
+              sys.exit("no ipa produced")
+          ipa = ipas[0]
+          with zipfile.ZipFile(ipa) as z:
+              name = [n for n in z.namelist() if n.startswith("Payload/") and n.endswith("Info.plist")][0]
+              pl = plistlib.loads(z.read(name))
+          print("ipa             :", ipa)
+          print("bundle          :", pl.get("CFBundleIdentifier"), pl.get("CFBundleShortVersionString"))
+          print("MinimumOSVersion:", pl.get("MinimumOSVersion"))
+          major = int(str(pl.get("MinimumOSVersion", "0")).split(".")[0])
+          if major > 16:
+              sys.exit("minimum iOS version is above 16.0")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios16-optimized-ipa
+          path: upstream/src-tauri/target/ios/*.ipa
+          if-no-files-found: error
+          retention-days: 14
